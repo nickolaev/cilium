@@ -581,6 +581,14 @@ func (s *egressGatewayMultigateway) Run(ctx context.Context, t *check.Test) {
 	// with egress IP.
 	testDNSQuery(ctx, t, ct, s)
 
+	// Use a separate listener so connections from the L7 egress gateway test
+	// cannot share connection state with this test.
+	externalEchoSvc, externalEchoPods, err := ct.MultigatewayExternalEcho(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	externalEchoService := externalEchoSvc.ToEchoIPService()
+
 	// Traffic matching an egress gateway policy should leave the cluster masqueraded with
 	// the egress IP (pod to external service using DNS)
 	i := 0
@@ -591,26 +599,23 @@ func (s *egressGatewayMultigateway) Run(ctx context.Context, t *check.Test) {
 				client.Pod.Namespace, client.Pod.Name, client.Pod.Status.PodIP)
 		}
 
-		for _, externalEchoSvc := range ct.EchoExternalServices() {
-			externalEcho := externalEchoSvc.ToEchoIPService()
-			t.ForEachIPFamily(func(ipFam features.IPFamily) {
-				gatewayIP := assignedGateway.internalIP
-				if ipFam == features.IPFamilyV6 {
-					if !ipv6Enabled {
-						return
-					}
-					gatewayIP = assignedGateway.internalIPsv6
+		t.ForEachIPFamily(func(ipFam features.IPFamily) {
+			gatewayIP := assignedGateway.internalIP
+			if ipFam == features.IPFamilyV6 {
+				if !ipv6Enabled {
+					return
 				}
-				if !gatewayIP.IsValid() {
-					t.Fatalf("Cannot find internal IP for gateway: %s", assignedGateway.name)
-				}
-				t.NewAction(s, fmt.Sprintf("curl-external-echo-service-%s-%d", ipFam, i), &client, externalEcho, ipFam).Run(func(a *check.Action) {
-					a.ExecInPod(ctx, a.CurlCommandWithOutput(externalEcho))
-					validateEgressGatewayClientIP(a, gatewayIP)
-				})
+				gatewayIP = assignedGateway.internalIPsv6
+			}
+			if !gatewayIP.IsValid() {
+				t.Fatalf("Cannot find internal IP for gateway: %s", assignedGateway.name)
+			}
+			t.NewAction(s, fmt.Sprintf("curl-external-echo-service-%s-%d", ipFam, i), &client, externalEchoService, ipFam).Run(func(a *check.Action) {
+				a.ExecInPod(ctx, a.CurlCommandWithOutput(externalEchoService))
+				validateEgressGatewayClientIP(a, gatewayIP)
 			})
-			i++
-		}
+		})
+		i++
 	}
 
 	// Traffic matching an egress gateway policy should leave the cluster masqueraded with the egress IP (pod to external service)
@@ -622,7 +627,7 @@ func (s *egressGatewayMultigateway) Run(ctx context.Context, t *check.Test) {
 				client.Pod.Namespace, client.Pod.Name, client.Pod.Status.PodIP)
 		}
 
-		for _, externalEcho := range ct.ExternalEchoPods() {
+		for _, externalEcho := range externalEchoPods {
 			externalEcho := externalEcho.ToEchoIPPod()
 			t.ForEachIPFamily(func(ipFam features.IPFamily) {
 				gatewayIP := assignedGateway.internalIP

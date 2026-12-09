@@ -77,10 +77,10 @@ const (
 	echoOtherNodeDeploymentName                = "echo-other-node"
 	EchoOtherNodeDeploymentHeadlessServiceName = "echo-other-node-headless"
 	echoExternalNodeDeploymentName             = "echo-external-node"
+	echoExternalMultigatewayDeploymentName     = "echo-external-multigateway"
 	corednsConfigMapName                       = "coredns-configmap"
 	corednsConfigVolumeName                    = "coredns-config-volume"
 	kindEchoName                               = "echo"
-	kindEchoExternalNodeName                   = "echo-external-node"
 	kindClientName                             = "client"
 	kindPerfName                               = "perf"
 	kindL7LBName                               = "l7-lb"
@@ -1676,46 +1676,14 @@ func (ct *ConnectivityTest) deploy(ctx context.Context) error {
 			}
 		}
 
-		_, err = ct.clients.src.GetDeployment(ctx, ct.params.TestNamespace, echoExternalNodeDeploymentName, metav1.GetOptions{})
-		if err != nil {
-			ct.Logf("✨ [%s] Deploying echo-external-node deployment...", ct.clients.src.ClusterName())
-			// in case if test concurrency is > 1 port must be unique for each test namespace
-			port := ct.Params().ExternalDeploymentPort
-			echoExternalDeployment := newDeployment(deploymentParameters{
-				Name:           echoExternalNodeDeploymentName,
-				Kind:           kindEchoExternalNodeName,
-				Port:           port,
-				NamedPort:      fmt.Sprintf("http-%d", port),
-				HostPort:       port,
-				Image:          ct.params.JSONMockImage,
-				Labels:         map[string]string{"external": "echo"},
-				Annotations:    ct.params.DeploymentAnnotations.Match(echoExternalNodeDeploymentName),
-				NodeSelector:   map[string]string{"cilium.io/no-schedule": "true"},
-				ReadinessProbe: newLocalReadinessProbe(port, "/"),
-				HostNetwork:    true,
-				Tolerations: append(
-					[]corev1.Toleration{
-						{Operator: corev1.TolerationOpExists},
-					},
-					ct.params.GetTolerations()...,
-				),
-			})
-			_, err = ct.clients.src.CreateServiceAccount(ctx, ct.params.TestNamespace, k8s.NewServiceAccount(echoExternalNodeDeploymentName), metav1.CreateOptions{})
-			if err != nil {
-				return fmt.Errorf("unable to create service account %s: %w", echoExternalNodeDeploymentName, err)
-			}
-			_, err = ct.clients.src.CreateDeployment(ctx, ct.params.TestNamespace, echoExternalDeployment, metav1.CreateOptions{})
-			if err != nil {
-				return fmt.Errorf("unable to create deployment %s: %w", echoExternalNodeDeploymentName, err)
-			}
-
-			svc := newService(echoExternalNodeDeploymentName,
-				map[string]string{"name": echoExternalNodeDeploymentName, "kind": kindEchoExternalNodeName},
-				map[string]string{"kind": kindEchoExternalNodeName}, "http", port, "ClusterIP")
-			svc.Spec.ClusterIP = corev1.ClusterIPNone
-			_, err := ct.clients.src.CreateService(ctx, ct.params.TestNamespace, svc, metav1.CreateOptions{})
-			if err != nil {
-				return fmt.Errorf("unable to create service %s: %w", echoExternalNodeDeploymentName, err)
+		if err := ct.deployExternalEcho(ctx, echoExternalNodeDeploymentName, ct.params.ExternalDeploymentPort); err != nil {
+			return err
+		}
+		if ct.params.TestNamespaceIndex == 0 && ct.Features[features.EgressGateway].Enabled {
+			// Share one listener in the first test namespace. Its port is below
+			// the range used by the per-namespace external echo deployments.
+			if err := ct.deployExternalEcho(ctx, echoExternalMultigatewayDeploymentName, ct.params.ExternalDeploymentPort-1); err != nil {
+				return err
 			}
 		}
 	} else {
@@ -2012,6 +1980,87 @@ func (ct *ConnectivityTest) patchDeployment(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (ct *ConnectivityTest) deployExternalEcho(ctx context.Context, name string, port int) error {
+	client := ct.clients.src
+	namespace := ct.params.TestNamespace
+	_, err := client.GetDeployment(ctx, namespace, name, metav1.GetOptions{})
+	if err != nil && !k8sErrors.IsNotFound(err) {
+		return fmt.Errorf("unable to get deployment %s: %w", name, err)
+	}
+	if k8sErrors.IsNotFound(err) {
+		ct.Logf("✨ [%s] Deploying %s deployment...", client.ClusterName(), name)
+		deployment := newDeployment(deploymentParameters{
+			Name:           name,
+			Kind:           name,
+			Port:           port,
+			NamedPort:      fmt.Sprintf("http-%d", port),
+			HostPort:       port,
+			Image:          ct.params.JSONMockImage,
+			Labels:         map[string]string{"external": "echo"},
+			Annotations:    ct.params.DeploymentAnnotations.Match(name),
+			NodeSelector:   map[string]string{defaults.CiliumNoScheduleLabel: "true"},
+			ReadinessProbe: newLocalReadinessProbe(port, "/"),
+			HostNetwork:    true,
+			Tolerations: append(
+				[]corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+				ct.params.GetTolerations()...,
+			),
+		})
+		if _, err := client.CreateServiceAccount(ctx, namespace, k8s.NewServiceAccount(name), metav1.CreateOptions{}); err != nil && !k8sErrors.IsAlreadyExists(err) {
+			return fmt.Errorf("unable to create service account %s: %w", name, err)
+		}
+		if _, err := client.CreateDeployment(ctx, namespace, deployment, metav1.CreateOptions{}); err != nil {
+			return fmt.Errorf("unable to create deployment %s: %w", name, err)
+		}
+	}
+
+	_, err = client.GetService(ctx, namespace, name, metav1.GetOptions{})
+	if err == nil {
+		return nil
+	}
+	if !k8sErrors.IsNotFound(err) {
+		return fmt.Errorf("unable to get service %s: %w", name, err)
+	}
+
+	svc := newService(name, map[string]string{"name": name, "kind": name},
+		map[string]string{"kind": name}, "http", port, "ClusterIP")
+	svc.Spec.ClusterIP = corev1.ClusterIPNone
+	if _, err := client.CreateService(ctx, namespace, svc, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("unable to create service %s: %w", name, err)
+	}
+	return nil
+}
+
+// MultigatewayExternalEcho returns the dedicated external echo service and its pods.
+func (ct *ConnectivityTest) MultigatewayExternalEcho(ctx context.Context) (Service, []Pod, error) {
+	client := ct.clients.src
+	namespace := ct.params.SharedTestNamespace
+	name := echoExternalMultigatewayDeploymentName
+	svc, err := client.GetService(ctx, namespace, name, metav1.GetOptions{})
+	if err != nil {
+		return Service{}, nil, fmt.Errorf("unable to get service %s/%s: %w", namespace, name, err)
+	}
+	service := Service{Service: svc}
+
+	pods, err := client.ListPods(ctx, namespace, metav1.ListOptions{LabelSelector: "name=" + name})
+	if err != nil {
+		return Service{}, nil, fmt.Errorf("unable to list pods for %s/%s: %w", namespace, name, err)
+	}
+	if len(pods.Items) == 0 {
+		return Service{}, nil, fmt.Errorf("no pods found for %s/%s", namespace, name)
+	}
+	peers := make([]Pod, 0, len(pods.Items))
+	for _, pod := range pods.Items {
+		peers = append(peers, Pod{
+			K8sClient: client,
+			Pod:       pod.DeepCopy(),
+			scheme:    "http",
+			port:      service.Port(),
+		})
+	}
+	return service, peers, nil
 }
 
 func (ct *ConnectivityTest) createTestConnDisruptServerDeployAndSvc(ctx context.Context, deployName, kind string, replicas int, svcName, appLabel string,
@@ -2720,6 +2769,9 @@ func (ct *ConnectivityTest) deploymentList() (srcList []string, dstList []string
 
 	if ct.Features[features.NodeWithoutCilium].Enabled {
 		srcList = append(srcList, echoExternalNodeDeploymentName)
+		if ct.params.TestNamespaceIndex == 0 && ct.Features[features.EgressGateway].Enabled {
+			srcList = append(srcList, echoExternalMultigatewayDeploymentName)
+		}
 	}
 
 	if ct.Features[features.LocalRedirectPolicy].Enabled {
@@ -3088,7 +3140,7 @@ func (ct *ConnectivityTest) validateDeployment(ctx context.Context) error {
 			}
 		}
 
-		echoExternalServices, err := ct.clients.dst.ListServices(ctx, ct.params.TestNamespace, metav1.ListOptions{LabelSelector: "kind=" + kindEchoExternalNodeName})
+		echoExternalServices, err := ct.clients.dst.ListServices(ctx, ct.params.TestNamespace, metav1.ListOptions{LabelSelector: "kind=" + echoExternalNodeDeploymentName})
 		if err != nil {
 			return fmt.Errorf("unable to list echo external services: %w", err)
 		}
