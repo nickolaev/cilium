@@ -347,7 +347,8 @@ ct_entry_matches_types(const struct ct_entry *entry __maybe_unused,
 
 /**
  * Returns CT_NEW or CT_ESTABLISHED.
- * 'ct_state', if not nullptr, will be filled in only if CT_ESTABLISHED is returned.
+ * 'ct_state', if not nullptr, is populated for CT_ESTABLISHED. Its
+ * closing flag also identifies an ingress TCP teardown on a miss.
  */
 static __always_inline enum ct_status
 __ct_lookup(const void *map, const struct __ctx_buff *ctx, const void *tuple,
@@ -357,6 +358,10 @@ __ct_lookup(const void *map, const struct __ctx_buff *ctx, const void *tuple,
 {
 	bool syn = seen_flags.value & TCP_FLAG_SYN;
 	struct ct_entry *entry;
+
+	/* Endpoint ingress callers reuse the state buffer across packets. */
+	if (ct_state && dir == CT_INGRESS)
+		ct_state->closing = action == ACTION_CLOSE;
 
 	entry = map_lookup_elem(map, tuple);
 	if (entry) {
@@ -417,7 +422,7 @@ __ct_lookup(const void *map, const struct __ctx_buff *ctx, const void *tuple,
 					entry->tx_closing = 1;
 				}
 			}
-			if (ct_state)
+			if (ct_state && dir != CT_INGRESS)
 				ct_state->closing = 1;
 
 			*monitor = TRACE_PAYLOAD_LEN;

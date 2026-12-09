@@ -1905,7 +1905,10 @@ ipv6_policy(struct __ctx_buff *ctx, struct ipv6hdr *ip6, __u32 src_label,
 		break;
 	}
 
-	if (ret == CT_NEW) {
+	/* An untracked FIN or RST belongs to connection teardown. Do not
+	 * create ingress state that could classify future egress as replies.
+	 */
+	if (ret == CT_NEW && !ct_state->closing) {
 		ct_state_new.src_sec_id = src_label;
 		ct_state_new.from_tunnel = from_tunnel;
 		ct_state_new.proxy_redirect = *proxy_port > 0;
@@ -2203,7 +2206,10 @@ ipv4_policy(struct __ctx_buff *ctx, struct iphdr *ip4, __u32 src_label,
 		break;
 	}
 
-	if (ret == CT_NEW) {
+	/* An untracked FIN or RST belongs to connection teardown. Do not
+	 * create ingress state that could classify future egress as replies.
+	 */
+	if (ret == CT_NEW && !ct_state->closing) {
 		if (NODEPORT_ENABLED && CONFIG(srv6_cfg).enable)
 			ct_state_new.node_port =
 				ct_has_nodeport_egress_entry4(get_ct_map4(tuple),
