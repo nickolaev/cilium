@@ -319,4 +319,108 @@ int svc_test(__maybe_unused struct __sk_buff *sctx)
 	test_finish();
 }
 
+CHECK("tc", "ct_ingress_untracked_teardown")
+int ct_ingress_untracked_teardown(__maybe_unused struct __sk_buff *ctx)
+{
+	struct ipv4_ct_tuple tuple = {};
+	struct ct_state state = {};
+	union tcp_flags flags = {};
+	__u32 monitor = 0;
+	const void *map;
+
+	test_init();
+
+	tuple.nexthdr = IPPROTO_TCP;
+	tuple.flags = TUPLE_F_IN;
+	tuple.saddr = bpf_htonl(0xc0000201);
+	tuple.daddr = bpf_htonl(0xc6336402);
+	map = get_ct_map4(&tuple);
+
+	flags.value = TCP_FLAG_SYN;
+	assert(__ct_lookup(map, ctx, &tuple, ct_tcp_select_action(flags),
+			   CT_INGRESS, CT_ENTRY_ANY, &state, true,
+			   flags, &monitor) == CT_NEW);
+	assert(!state.closing);
+
+	flags.value = TCP_FLAG_FIN | TCP_FLAG_ACK;
+	assert(__ct_lookup(map, ctx, &tuple, ct_tcp_select_action(flags),
+			   CT_INGRESS, CT_ENTRY_ANY, &state, true,
+			   flags, &monitor) == CT_NEW);
+	assert(state.closing);
+
+	flags.value = TCP_FLAG_RST;
+	assert(__ct_lookup(map, ctx, &tuple, ct_tcp_select_action(flags),
+			   CT_INGRESS, CT_ENTRY_ANY, &state, true,
+			   flags, &monitor) == CT_NEW);
+	assert(state.closing);
+
+	/* Ingress reuses the lookup state for the next packet. */
+	flags.value = TCP_FLAG_SYN;
+	assert(__ct_lookup(map, ctx, &tuple, ct_tcp_select_action(flags),
+			   CT_INGRESS, CT_ENTRY_ANY, &state, true,
+			   flags, &monitor) == CT_NEW);
+	assert(!state.closing);
+
+	test_finish();
+}
+
+CHECK("tc", "ct_reply4_new_outbound")
+int ct_reply4_new_outbound(__maybe_unused struct __sk_buff *ctx)
+{
+	struct ipv4_ct_tuple flow = {
+		.saddr = bpf_htonl(0xc0000201),
+		.daddr = bpf_htonl(0xc6336402),
+		.sport = bpf_htons(443),
+		.dport = bpf_htons(50000),
+		.nexthdr = IPPROTO_TCP,
+		.flags = TUPLE_F_OUT,
+	};
+
+	test_init();
+	assert(!ct_is_reply4(get_ct_map4(&flow), &flow));
+	assert(flow.flags == TUPLE_F_OUT);
+	test_finish();
+}
+
+CHECK("tc", "ct_reply4_valid_inbound_reply")
+int ct_reply4_valid_inbound_reply(__maybe_unused struct __sk_buff *ctx)
+{
+	struct ipv4_ct_tuple reply = {
+		.saddr = bpf_htonl(0xc0000203),
+		.daddr = bpf_htonl(0xc6336404),
+		.sport = bpf_htons(50001),
+		.dport = bpf_htons(443),
+		.nexthdr = IPPROTO_TCP,
+		.flags = TUPLE_F_OUT,
+	};
+	struct ipv4_ct_tuple inbound = reply;
+	struct ct_entry established = {
+		.lifetime = bpf_mono_now() +
+			    bpf_sec_to_mono(CONFIG(ct_timeouts).connection_lifetime_tcp),
+		.rx_flags_seen = tcp_flags_to_u8(TCP_FLAG_SYN | TCP_FLAG_ACK),
+		.tx_flags_seen = tcp_flags_to_u8(TCP_FLAG_SYN | TCP_FLAG_ACK),
+		.seen_non_syn = 1,
+	};
+	const void *map = get_ct_map4(&reply);
+	bool is_reply;
+	int err;
+
+	test_init();
+
+	inbound.flags = TUPLE_F_IN;
+	err = map_update_elem(map, &inbound, &established, BPF_NOEXIST);
+	if (err)
+		test_fatal("initializing established inbound connection: %d", err);
+
+	is_reply = ct_is_reply4(map, &reply);
+	err = map_delete_elem(map, &inbound);
+	if (err)
+		test_fatal("cleaning up established inbound connection: %d", err);
+
+	assert(is_reply);
+	assert(reply.flags == TUPLE_F_OUT);
+
+	test_finish();
+}
+
 BPF_LICENSE("Dual BSD/GPL");
